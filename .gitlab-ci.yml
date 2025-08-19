@@ -1,0 +1,12 @@
+stages:
+  - build
+  - deploy
+variables:
+  GIT_DEPTH: 0
+  SECURE_LOG_LEVEL: debug
+  GIT_SSL_NO_VERIFY: 'true'
+include:
+  - project: 'f19/vlo/cicd'
+    file: docker-build.yaml
+  - project: 'f19/vlo/cicd'
+    file: deploy.yaml
