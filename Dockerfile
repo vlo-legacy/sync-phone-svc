@@ -43,26 +43,11 @@ COPY --from=builder /app/sync-phone-consumer .
 RUN mkdir -p /app/result && \
     chown -R sync-phone-consumer:appgroup /app
 
-# Create entrypoint script
-RUN echo '#!/bin/bash' > /app/entrypoint.sh && \
-    echo 'set -e' >> /app/entrypoint.sh && \
-    echo 'export LD_LIBRARY_PATH="/usr/lib/swift/linux:/usr/lib/swift:/usr/share/swift/usr/lib/swift/linux:$LD_LIBRARY_PATH"' >> /app/entrypoint.sh && \
-    echo 'exec ./sync-phone-consumer "$@"' >> /app/entrypoint.sh && \
-    chmod +x /app/entrypoint.sh && \
-    chown sync-phone-consumer:appgroup /app/entrypoint.sh
-
-# Switch to non-root user
 USER sync-phone-consumer
 
 # Expose port (if needed for health checks)
 EXPOSE 8689
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ps aux | grep sync-phone-consumer || exit 1
 
 # Use entrypoint script
-ENTRYPOINT ["/app/entrypoint.sh"]
-
-# Default command (can be overridden)
-CMD ["--help"] 
+CMD ["/app/sync-phone-consumer"]
