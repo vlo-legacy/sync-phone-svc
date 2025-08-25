@@ -1,9 +1,6 @@
 # Build stage
 FROM golang:1.23.4-bullseye AS builder
 
-# Install git and ca-certificates (needed for go mod download)
-RUN apt-get update && apt-get install -y git ca-certificates && rm -rf /var/lib/apt/lists/*
-
 # Set working directory
 WORKDIR /app
 
@@ -21,13 +18,6 @@ RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o sync-phone-consum
 
 # Use the latest official Swift image
 FROM golang:1.23.4-bullseye AS runner
-
-RUN export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true \
-    && apt-get -q update \
-    && apt-get -q dist-upgrade -y \
-    && apt-get install -y libjemalloc-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 
 # Create non-root user
 RUN groupadd -g 1001 appgroup && \
