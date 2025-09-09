@@ -96,6 +96,28 @@ func (db *DB) UpsertPhoneNumber(data PhoneDataInput) error {
 		spamScore = &score
 	}
 
+	// First, check if a record with this phone number exists and has a user_id
+	var existingUserID *string
+	var existingName *string
+	checkQuery := `SELECT user_id, name FROM phone_number WHERE phone = $1`
+	err = db.QueryRow(checkQuery, data.PhoneNumber).Scan(&existingUserID, &existingName)
+
+	// If record exists and has user_id, insert new name into separate table instead of updating
+	if err == nil && existingUserID != nil && existingName != nil && *existingName != data.FullName {
+		// Insert new name into names table
+		insertNameQuery := `
+			INSERT INTO names (id, created_at, updated_at, name, phone, user_id, named_user_id)
+			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
+			ON CONFLICT (user_id, phone, name) DO NOTHING
+		`
+		_, err = db.Exec(insertNameQuery, time.Now(), time.Now(), data.FullName, data.PhoneNumber, *existingUserID, *existingUserID)
+		if err != nil {
+			log.Printf("Warning: Failed to insert name into names table: %v", err)
+		} else {
+			log.Printf("   Skipped name update for user-associated phone %s, inserted into names table: %s", data.PhoneNumber, data.FullName)
+		}
+	}
+
 	// Use PostgreSQL's INSERT ... ON CONFLICT for efficient upsert
 	// Note: user_id is not updated as it's not provided in the input data and should be preserved
 	query := `
@@ -106,17 +128,14 @@ func (db *DB) UpsertPhoneNumber(data PhoneDataInput) error {
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
 		)
 		ON CONFLICT (phone) DO UPDATE SET
-			id = EXCLUDED.id,
 			updated_at = EXCLUDED.updated_at,
 			classification = EXCLUDED.classification,
 			type = EXCLUDED.type,
-			name = EXCLUDED.name,
-			country_code = EXCLUDED.country_code,
-			business = EXCLUDED.business,
-			priority = EXCLUDED.priority,
-			verified = EXCLUDED.verified,
+			name = CASE 
+				WHEN phone_number.user_id IS NOT NULL THEN phone_number.name 
+				ELSE EXCLUDED.name 
+			END,
 			spam_score = EXCLUDED.spam_score
-			-- user_id is NOT updated - preserves existing user association
 	`
 
 	_, err = db.Exec(query,
