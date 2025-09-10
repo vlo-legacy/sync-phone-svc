@@ -9,7 +9,7 @@ import (
 
 	cfg "sync-phone-consumer/config"
 
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // PhoneNumber represents a phone number record from the database
@@ -49,10 +49,10 @@ type DB struct {
 
 // NewConnection creates a new database connection
 func NewConnection(host, port, dbname, user, password, sslmode string) (*DB, error) {
-	connStr := fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s sslmode=%s",
-		host, port, dbname, user, password, sslmode)
+	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+		user, password, host, port, dbname, sslmode)
 
-	db, err := sql.Open("postgres", connStr)
+	db, err := sql.Open("pgx", connStr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database connection: %v", err)
 	}
