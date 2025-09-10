@@ -57,6 +57,7 @@ type PhoneData struct {
 }
 
 // KafkaConsumer represents a Kafka consumer
+// It implements sarama.ConsumerGroupHandler interface
 type KafkaConsumer struct {
 	consumer       sarama.ConsumerGroup
 	topic          string
@@ -78,13 +79,24 @@ func NewBatchProcessor(batchSize int, batchTimeout time.Duration) *BatchProcesso
 
 // startTimer starts the timer if it's not already running
 func (bp *BatchProcessor) startTimer() {
+	log.Printf("🔍 startTimer called - about to acquire mutex lock...")
+
 	bp.mutex.Lock()
+	log.Printf("🔍 startTimer: mutex lock acquired")
 	defer bp.mutex.Unlock()
+
+	log.Printf("🔍 startTimer called - current timerActive: %v, batch size: %d", bp.timerActive, len(bp.batch))
 
 	if !bp.timerActive && len(bp.batch) > 0 {
 		bp.timerActive = true
 		log.Printf("⏰ Starting timer for batch processing (every %v)", bp.batchTimeout)
+	} else if bp.timerActive {
+		log.Printf("🔍 Timer already active - no need to restart")
+	} else {
+		log.Printf("🔍 Timer not started - batch is empty (size: %d)", len(bp.batch))
 	}
+
+	log.Printf("🔍 startTimer completed successfully")
 }
 
 // stopTimer stops the timer if there are no records
@@ -92,9 +104,25 @@ func (bp *BatchProcessor) stopTimer() {
 	bp.mutex.Lock()
 	defer bp.mutex.Unlock()
 
+	log.Printf("🔍 stopTimer called - current timerActive: %v, batch size: %d", bp.timerActive, len(bp.batch))
+
 	if bp.timerActive && len(bp.batch) == 0 {
 		bp.timerActive = false
 		log.Printf("⏰ Stopping timer (no records in batch)")
+	} else {
+		log.Printf("🔍 Timer not stopped - timerActive: %v, batch size: %d", bp.timerActive, len(bp.batch))
+	}
+}
+
+// ensureTimerActive ensures the timer is active if there are records in the batch
+func (bp *BatchProcessor) ensureTimerActive() {
+	bp.mutex.Lock()
+	defer bp.mutex.Unlock()
+
+	if len(bp.batch) > 0 && !bp.timerActive {
+		log.Printf("🔍 Auto-restarting timer - batch has %d records but timer is inactive", len(bp.batch))
+		bp.timerActive = true
+		log.Printf("⏰ Timer auto-restarted for batch processing (every %v)", bp.batchTimeout)
 	}
 }
 
@@ -112,9 +140,23 @@ func (bp *BatchProcessor) Start() {
 				timerActive := bp.timerActive
 				bp.mutex.Unlock()
 
+				log.Printf("🔍 Timer tick received - timerActive: %v, batch size: %d", timerActive, currentSize)
+
+				// Safety check: ensure timer is active if there are records
+				if currentSize > 0 && !timerActive {
+					log.Printf("🔍 Safety check: Timer should be active but isn't, auto-restarting")
+					bp.ensureTimerActive()
+					// Re-check the state after ensuring timer is active
+					bp.mutex.Lock()
+					timerActive = bp.timerActive
+					bp.mutex.Unlock()
+				}
+
 				if timerActive && currentSize > 0 {
 					log.Printf("⏰ Timer triggered! Processing %d records (every %v)", currentSize, bp.batchTimeout)
 					bp.processBatch()
+				} else {
+					log.Printf("🔍 Timer tick ignored - timerActive: %v, batch size: %d", timerActive, currentSize)
 				}
 				// If timer is not active, just continue (no processing)
 			case <-bp.done:
@@ -122,6 +164,22 @@ func (bp *BatchProcessor) Start() {
 				log.Printf("🛑 Batch processor stopping, processing remaining records...")
 				// Process any remaining items
 				bp.processBatch()
+				return
+			}
+		}
+	}()
+
+	// Start a periodic health check goroutine
+	go func() {
+		healthTicker := time.NewTicker(30 * time.Second) // Check every 30 seconds
+		defer healthTicker.Stop()
+
+		for {
+			select {
+			case <-healthTicker.C:
+				bp.ensureTimerActive()
+				log.Printf("🔍 Health check: Timer state verified")
+			case <-bp.done:
 				return
 			}
 		}
@@ -142,26 +200,58 @@ func (bp *BatchProcessor) GetTimerStatus() bool {
 	return bp.timerActive
 }
 
+// DebugBatchStatus logs the current batch and timer status for debugging
+func (bp *BatchProcessor) DebugBatchStatus() {
+	log.Printf("🔍 DebugBatchStatus called - about to acquire mutex lock...")
+
+	bp.mutex.Lock()
+	log.Printf("🔍 DebugBatchStatus: mutex lock acquired")
+	defer bp.mutex.Unlock()
+
+	log.Printf("🔍 DEBUG: Batch Status - Size: %d/%d, Timer Active: %v, Batch Content: %v",
+		len(bp.batch), bp.batchSize, bp.timerActive, bp.batch)
+
+	log.Printf("🔍 DebugBatchStatus completed successfully")
+}
+
 // Stop stops the batch processor
 func (bp *BatchProcessor) Stop() {
 	close(bp.done)
 }
 
 // AddToBatch adds a phone data record to the current batch
-func (bp *BatchProcessor) AddToBatch(data database.PhoneDataInput) {
-	bp.mutex.Lock()
-	defer bp.mutex.Unlock()
+func (bp *BatchProcessor) AddToBatch(data database.PhoneDataInput) error {
+	log.Printf("🔍 AddToBatch called with phone: %s, name: %s", data.PhoneNumber, data.FullName)
+	log.Printf("🔍 About to acquire mutex lock...")
 
+	bp.mutex.Lock()
+	log.Printf("🔍 Mutex lock acquired successfully")
+
+	// Add record to batch
+	log.Printf("🔍 Adding record to batch...")
 	bp.batch = append(bp.batch, data)
 	currentSize := len(bp.batch)
 
-	// Start timer if this is the first record
-	if currentSize == 1 {
+	// Check if we need to start timer
+	shouldStartTimer := (currentSize == 1 || !bp.timerActive)
+
+	// Check if we need to process immediately
+	shouldProcessImmediately := (currentSize >= bp.batchSize)
+
+	log.Printf("🔍 Batch size after adding: %d/%d", currentSize, bp.batchSize)
+	log.Printf("🔍 Should start timer: %v, Should process immediately: %v", shouldStartTimer, shouldProcessImmediately)
+
+	bp.mutex.Unlock()
+	log.Printf("🔍 Mutex lock released")
+
+	// Start timer if needed (outside of mutex lock to avoid deadlock)
+	if shouldStartTimer {
+		log.Printf("🔍 Starting timer for record (first record or timer inactive)")
 		bp.startTimer()
 	}
 
-	// If batch reaches 500 records, process immediately (don't wait for timer)
-	if currentSize >= bp.batchSize {
+	// Process immediately if batch size reached (outside of mutex lock)
+	if shouldProcessImmediately {
 		log.Printf("📦 Batch reached %d records! Processing immediately (after %v)", currentSize, bp.batchTimeout)
 		go bp.processBatch()
 	} else {
@@ -172,6 +262,11 @@ func (bp *BatchProcessor) AddToBatch(data database.PhoneDataInput) {
 	}
 
 	// Note: Records will also be processed every 10s by timer if not reaching 500
+	log.Printf("🔍 Final batch state after adding record:")
+	bp.DebugBatchStatus()
+
+	log.Printf("🔍 AddToBatch completed successfully")
+	return nil
 }
 
 // processBatch processes the current batch of records
@@ -358,6 +453,9 @@ func NewKafkaConsumer() (*KafkaConsumer, error) {
 		return nil, fmt.Errorf("database connection not initialized - call InitDatabase() first")
 	}
 
+	log.Printf("⚙️ Creating Kafka consumer with config: brokers=%s, topic=%s, group=%s, batchSize=%d, batchTimeout=%ds",
+		cfg.KafkaBrokers, cfg.KafkaTopic, cfg.KafkaGroupID, cfg.BatchSize, cfg.BatchTimeout)
+
 	// Create batch processor with 500 rows per 10 seconds
 	batchProcessor := NewBatchProcessor(cfg.BatchSize, time.Duration(cfg.BatchTimeout)*time.Second)
 	batchProcessor.Start()
@@ -366,11 +464,18 @@ func NewKafkaConsumer() (*KafkaConsumer, error) {
 	config.Consumer.Group.Rebalance.Strategy = sarama.BalanceStrategyRoundRobin
 	config.Consumer.Offsets.Initial = sarama.OffsetOldest
 
+	// Add more detailed logging
+	config.Consumer.Group.Session.Timeout = 20 * time.Second
+	config.Consumer.Group.Heartbeat.Interval = 3 * time.Second
+	config.Consumer.Group.Rebalance.Timeout = 60 * time.Second
+
 	consumer, err := sarama.NewConsumerGroup([]string{cfg.KafkaBrokers}, cfg.KafkaGroupID, config)
 	if err != nil {
 		batchProcessor.Stop()
 		return nil, fmt.Errorf("failed to create consumer group: %v", err)
 	}
+
+	log.Printf("✅ Kafka consumer created successfully")
 
 	return &KafkaConsumer{
 		consumer:       consumer,
@@ -387,49 +492,71 @@ func StartKafkaConsumer() error {
 		return fmt.Errorf("cannot start Kafka consumer: database connection not initialized")
 	}
 
+	log.Printf("🚀 Starting Kafka consumer for topic: %s, group: %s", cfg.KafkaTopic, cfg.KafkaGroupID)
+
 	consumer, err := NewKafkaConsumer()
 	if err != nil {
 		return fmt.Errorf("failed to create Kafka consumer: %v", err)
 	}
 	defer func() {
+		log.Printf("🛑 Closing Kafka consumer...")
 		consumer.consumer.Close()
 		consumer.batchProcessor.Stop()
 	}()
 
 	ctx := context.Background()
 	for {
+		log.Printf("🔄 Starting consumer group consumption...")
 		err := consumer.consumer.Consume(ctx, []string{consumer.topic}, consumer)
 		if err != nil {
-			log.Printf("Error from consumer: %v", err)
+			log.Printf("❌ Error from consumer: %v", err)
+			// Add a small delay before retrying to avoid tight loop
+			time.Sleep(5 * time.Second)
 		}
 		if ctx.Err() != nil {
+			log.Printf("🛑 Consumer context error: %v", ctx.Err())
 			return ctx.Err()
 		}
-		consumer.ready = make(chan bool)
+		// Don't recreate the ready channel - this breaks consumer group sessions
+		// consumer.ready = make(chan bool)
 	}
 }
 
 // Setup is called when a new session is created
 func (k *KafkaConsumer) Setup(sarama.ConsumerGroupSession) error {
+	log.Printf("🔄 Consumer group session setup - ready to consume from topic: %s", k.topic)
 	close(k.ready)
 	return nil
 }
 
 // Cleanup is called when a session is finished
 func (k *KafkaConsumer) Cleanup(sarama.ConsumerGroupSession) error {
+	log.Printf("🔄 Consumer group session cleanup completed")
 	return nil
 }
 
 // ConsumeClaim processes messages from a claim
 func (k *KafkaConsumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	log.Printf("🔄 Starting to consume messages from partition %d, offset %d", claim.InitialOffset(), claim.InitialOffset())
+
+	messageCount := 0
 	for {
 		select {
 		case message := <-claim.Messages():
+			if message == nil {
+				log.Printf("🔄 No more messages from partition %d", claim.Partition())
+				return nil
+			}
+
+			messageCount++
+			log.Printf("📥 Processing message %d from partition %d, offset %d", messageCount, message.Partition, message.Offset)
+
 			if err := k.processMessage(message); err != nil {
-				log.Printf("Error processing message: %v", err)
+				log.Printf("❌ Error processing message: %v", err)
 			}
 			session.MarkMessage(message, "")
 		case <-session.Context().Done():
+			log.Printf("🔄 Session context done for partition %d", claim.Partition())
 			return nil
 		}
 	}
@@ -437,10 +564,17 @@ func (k *KafkaConsumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim 
 
 // processMessage processes a single Kafka message
 func (k *KafkaConsumer) processMessage(message *sarama.ConsumerMessage) error {
+	log.Printf("🔍 Starting to process message: %s", string(message.Value))
+
 	var kafkaMsg KafkaMessage
 	if err := json.Unmarshal(message.Value, &kafkaMsg); err != nil {
+		log.Printf("❌ JSON unmarshal failed: %v", err)
+		log.Printf("🔍 Raw message content: %s", string(message.Value))
 		return fmt.Errorf("failed to unmarshal message: %v", err)
 	}
+
+	log.Printf("🔍 Successfully unmarshaled message: Operation=%s, Source=%s", kafkaMsg.Operation, kafkaMsg.Source)
+	log.Printf("🔍 Phone data: ID=%s, Phone=%s, Name=%s, Type=%s", kafkaMsg.Data.ID, kafkaMsg.Data.PhoneNumber, kafkaMsg.Data.FullName, kafkaMsg.Data.Type)
 
 	// Record message for monitoring
 	if ServiceMonitor != nil {
@@ -460,8 +594,13 @@ func (k *KafkaConsumer) processMessage(message *sarama.ConsumerMessage) error {
 		ProcessedAt: kafkaMsg.Data.ProcessedAt,
 	}
 
+	log.Printf("🔍 About to add to batch: %s (Name: %s)", phoneDataInput.PhoneNumber, phoneDataInput.FullName)
+
 	// Add to batch instead of processing immediately
-	k.batchProcessor.AddToBatch(phoneDataInput)
+	if err := k.batchProcessor.AddToBatch(phoneDataInput); err != nil {
+		log.Printf("❌ Failed to add to batch: %v", err)
+		return err
+	}
 
 	log.Printf("📥 Added to batch: %s (Name: %s)", kafkaMsg.Data.PhoneNumber, kafkaMsg.Data.FullName)
 	return nil
